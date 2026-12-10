@@ -1,0 +1,38 @@
+flowchart LR
+    classDef data fill:#1e3a5f,stroke:#60a5fa,color:#f8fafc
+    classDef engine fill:#1e463a,stroke:#34d399,color:#f8fafc
+    classDef harness fill:#3b2f5e,stroke:#a78bfa,color:#f8fafc
+    classDef output fill:#4a3520,stroke:#fbbf24,color:#f8fafc
+
+    subgraph Data["1. Data & Models"]
+        JSON["eval_dataset.json\n3 Disks, 4 Cases"]:::data
+        Models["models.py\nPydantic v2 + Ground Truth"]:::data
+        JSON -->|validate| Models
+    end
+
+    subgraph Engine["2. Evaluation Engine"]
+        Init["__init__.py\nAuto-import"]:::engine
+        Reg["registry.py\nsingle / multi_run"]:::engine
+        Eval["evaluators.py\n4 Registered Checks"]:::engine
+        Init -->|loads| Eval
+        Eval -->|"@register_evaluator"| Reg
+    end
+
+    subgraph Tests["3. Pytest Harness"]
+        Conf["conftest.py\nFixtures & Hooks"]:::harness
+        Suite["test_evaluations.py\n47 Parametrized Tests"]:::harness
+        Conf -->|DISKS + DATASET| Suite
+        Reg -->|evaluators| Suite
+    end
+
+    subgraph Out["4. Outputs"]
+        Term["Terminal Summary\nASCII Tables"]:::output
+        Rep["report.md\n5-Section Report"]:::output
+        Ref["sample_report.md\nReference Copy"]:::output
+    end
+
+    Models --> Conf
+    Suite -->|"record BEFORE fail"| Conf
+    Conf --> Term
+    Conf --> Rep
+    Rep -.->|copied to| Ref
