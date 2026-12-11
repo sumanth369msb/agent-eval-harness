@@ -15,7 +15,7 @@ pip install -r requirements.txt
 pytest -v
 ```
 
-> **Note:** The dataset intentionally includes failing `model_v1` regressions alongside passing `model_v2` responses, so `pytest -v` will report 6 expected failures and generate `report.md`.
+> **Note:** The dataset includes `model_v2` live candidates alongside calibrated `model_v1` regression fixtures (`expected_checks`). `pytest -v` verifies that `model_v2` passes (`19/19`) and that all `6` planted `model_v1` regressions are caught (`54 passed` overall), writing the full 7-section report to `report.md`.
 
 ## 2. Explicit Domain Assumptions
 

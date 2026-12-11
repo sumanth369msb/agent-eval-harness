@@ -4,4 +4,6 @@ __pycache__/
 *.pyc
 .DS_Store
 report.md
+docs/
+new inputs/
 new inputs/

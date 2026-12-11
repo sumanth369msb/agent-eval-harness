@@ -4,7 +4,7 @@ from collections import defaultdict
 import json
 from pathlib import Path
 import sys
-from typing import Callable
+from typing import Callable, Optional
 
 import pytest
 
@@ -12,7 +12,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from eval_engine.models import CheckResult, EvalDataset  # noqa: E402
+from eval_engine.evaluators import compare_models  # noqa: E402
+from eval_engine.models import CaseComparison, CheckResult, EvalDataset  # noqa: E402
 
 RESULTS: list[CheckResult] = []
 
@@ -71,8 +72,17 @@ def _aggregate_counts(
     return counts
 
 
-def write_markdown_report(results: list[CheckResult], output_path: Path) -> None:
-    """Write deterministic Markdown evaluation report with all 5 required sections."""
+def _escape_cell(text: str) -> str:
+    """Escape Markdown pipe characters and newlines inside table cells."""
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def write_markdown_report(
+    results: list[CheckResult],
+    output_path: Path,
+    eval_dataset: Optional[EvalDataset] = None,
+) -> None:
+    """Write deterministic Markdown evaluation report with all structured sections."""
     total = len(results)
     passed = sum(1 for r in results if r.status == "PASS")
     borderline = sum(1 for r in results if r.status == "BORDERLINE")
@@ -83,6 +93,7 @@ def write_markdown_report(results: list[CheckResult], output_path: Path) -> None
     by_check = _aggregate_counts(results, lambda r: r.check_name)
     failures = [r for r in results if r.status == "FAIL"]
     warnings = [r for r in results if r.status == "BORDERLINE"]
+    consistency_results = [r for r in results if r.check_name == "consistency"]
 
     lines: list[str] = [
         "# Lucidity AI Evaluation Report",
@@ -165,7 +176,52 @@ def write_markdown_report(results: list[CheckResult], output_path: Path) -> None
         )
         for res in warnings:
             lines.append(
-                f"| `{res.case_id}` | `{res.model_version}` | `{res.run_id}` | `{res.check_name}` | {res.reason} |"
+                f"| `{res.case_id}` | `{res.model_version}` | `{res.run_id}` | `{res.check_name}` | {_escape_cell(res.reason)} |"
+            )
+
+    if eval_dataset is not None:
+        comparisons: list[CaseComparison] = compare_models(
+            eval_dataset, results, baseline_model="model_v1", candidate_model="model_v2"
+        )
+        lines.extend(
+            [
+                "",
+                "## 6. Baseline vs. Candidate Comparison (`model_v1` -> `model_v2`)",
+                "",
+                "| Case ID | Baseline (`model_v1`) | Candidate (`model_v2`) | Change | Note |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        for comp in comparisons:
+            lines.append(
+                f"| `{comp.case_id}` | `{comp.baseline_worst_status}` | "
+                f"`{comp.candidate_worst_status}` | **{comp.change}** | {_escape_cell(comp.note)} |"
+            )
+
+    if consistency_results:
+        lines.extend(
+            [
+                "",
+                "## 7. Multi-Run Consistency Telemetry",
+                "",
+                "| Case ID | Model Version | Status | Signature Agreement | Wording Similarity | Flaky? | Acceptable Variants |",
+                "| --- | --- | --- | ---: | ---: | --- | ---: |",
+            ]
+        )
+        for res in consistency_results:
+            agreement = res.details.get("signature_agreement")
+            agreement_str = (
+                f"{float(agreement) * 100:.0f}%"
+                if isinstance(agreement, (int, float))
+                else "n/a"
+            )
+            sim = res.details.get("wording_similarity")
+            sim_str = f"{float(sim):.3f}" if isinstance(sim, (int, float)) else "n/a"
+            flaky_str = "yes" if res.details.get("flaky") else "no"
+            variants = res.details.get("acceptable_variants", 0)
+            lines.append(
+                f"| `{res.case_id}` | `{res.model_version}` | `{res.status}` | "
+                f"{agreement_str} | {sim_str} | {flaky_str} | {variants} |"
             )
 
     lines.append("")
@@ -175,7 +231,7 @@ def write_markdown_report(results: list[CheckResult], output_path: Path) -> None
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     """Persist report.md at repository root when evaluation results exist."""
     if RESULTS:
-        write_markdown_report(RESULTS, ROOT_DIR / "report.md")
+        write_markdown_report(RESULTS, ROOT_DIR / "report.md", load_dataset())
 
 
 def pytest_terminal_summary(
@@ -187,6 +243,9 @@ def pytest_terminal_summary(
 
     by_check = _aggregate_counts(RESULTS, lambda r: r.check_name)
     by_model = _aggregate_counts(RESULTS, lambda r: r.model_version)
+    comparisons = compare_models(
+        load_dataset(), RESULTS, baseline_model="model_v1", candidate_model="model_v2"
+    )
 
     terminalreporter.write_sep("=", "Lucidity AI Evaluation Summary")
     terminalreporter.write_line("")
@@ -211,6 +270,13 @@ def pytest_terminal_summary(
         c = by_model[model_version]
         terminalreporter.write_line(
             f"  {model_version:<30} {c['PASS']:>6} {c['BORDERLINE']:>12} {c['FAIL']:>6}"
+        )
+
+    terminalreporter.write_line("")
+    terminalreporter.write_line("Baseline vs. Candidate Delta (model_v1 -> model_v2):")
+    for comp in comparisons:
+        terminalreporter.write_line(
+            f"  - {comp.case_id:<22} {comp.change:<22} ({comp.note})"
         )
 
     warnings = [r for r in RESULTS if r.status == "BORDERLINE"]

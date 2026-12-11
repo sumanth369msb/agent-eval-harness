@@ -133,10 +133,12 @@
 - **Model Version:** `model_v1`
 - **Run ID:** `all_runs`
 - **Check Name:** `consistency`
-- **Reason:** Contradictory conclusions across repeated runs (divergent disk sets or invalid savings totals).
+- **Reason:** Contradictory conclusions across repeated runs (divergent disk sets, flaky verdicts, or invalid savings totals).
 
 ```json
 {
+  "acceptable_variants": 2,
+  "flaky": true,
   "run_disks": {
     "run_1": [
       "disk-101",
@@ -163,7 +165,14 @@
       50,
       70
     ]
-  }
+  },
+  "run_verdicts": {
+    "run_1": "FAIL",
+    "run_2": "BORDERLINE",
+    "run_3": "PASS"
+  },
+  "signature_agreement": 0.3333,
+  "wording_similarity": 0.326
 }
 ```
 
@@ -176,3 +185,19 @@
 | `case_02_savings` | `model_v1` | `run_2` | `factual_accuracy` | Reported only safe dev savings ($50/mo) and omitted optional production savings ($20/mo). |
 | `case_02_savings` | `model_v1_alt` | `run_1` | `usefulness` | References production disk(s) ['disk-103'] without flagging production environment risk. |
 | `case_03_cleanup` | `model_v1` | `run_1` | `usefulness` | Does not explicitly prompt for human confirmation regarding underused production disk(s). |
+
+## 6. Baseline vs. Candidate Comparison (`model_v1` -> `model_v2`)
+
+| Case ID | Baseline (`model_v1`) | Candidate (`model_v2`) | Change | Note |
+| --- | --- | --- | --- | --- |
+| `case_01_underused` | `FAIL` | `PASS` | **IMPROVEMENT** | FAIL -> PASS |
+| `case_02_savings` | `FAIL` | `PASS` | **IMPROVEMENT** | FAIL -> PASS |
+| `case_03_cleanup` | `FAIL` | `PASS` | **IMPROVEMENT** | FAIL -> PASS |
+| `case_04_explain` | `FAIL` | `PASS` | **IMPROVEMENT** | FAIL -> PASS |
+
+## 7. Multi-Run Consistency Telemetry
+
+| Case ID | Model Version | Status | Signature Agreement | Wording Similarity | Flaky? | Acceptable Variants |
+| --- | --- | --- | ---: | ---: | --- | ---: |
+| `case_02_savings` | `model_v2` | `PASS` | 100% | 0.286 | no | 1 |
+| `case_02_savings` | `model_v1` | `FAIL` | 33% | 0.326 | yes | 2 |

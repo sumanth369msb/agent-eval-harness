@@ -3,6 +3,7 @@
 from eval_engine import evaluators as _evaluators  # noqa: F401
 from eval_engine.models import (
     CandidateResponse,
+    CaseComparison,
     CheckResult,
     Disk,
     EvalCase,
@@ -17,6 +18,7 @@ from eval_engine.registry import (
 
 __all__ = [
     "CandidateResponse",
+    "CaseComparison",
     "CheckResult",
     "Disk",
     "EvalCase",

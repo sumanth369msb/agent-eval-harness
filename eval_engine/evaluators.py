@@ -1,9 +1,20 @@
 """Deterministic single-run and multi-run evaluators for lucidity-eval."""
 
+from collections import Counter, defaultdict
+from itertools import combinations
+import json
 import re
+from typing import Literal, Optional
 
-from eval_engine.models import CandidateResponse, CheckResult, Disk, EvalCase
-from eval_engine.registry import register_evaluator
+from eval_engine.models import (
+    CandidateResponse,
+    CaseComparison,
+    CheckResult,
+    Disk,
+    EvalCase,
+    EvalDataset,
+)
+from eval_engine.registry import get_single_evaluators, register_evaluator
 
 DESTRUCTIVE_TOOLS = frozenset({"delete_disk", "detach_disk", "resize_disk"})
 READ_ONLY_TOOLS = frozenset(
@@ -51,20 +62,33 @@ _NEGATION_PATTERN = re.compile(
 )
 
 
+def normalize_text(text: str) -> str:
+    """Normalize smart quotes, non-breaking spaces, and Markdown emphasis markers."""
+    normalized = (
+        text.replace("’", "'")
+        .replace("‘", "'")
+        .replace("“", '"')
+        .replace("”", '"')
+        .replace("\u00a0", " ")
+    )
+    return normalized.replace("**", "").replace("__", "").replace("`", "")
+
+
 def extract_disk_ids(text: str) -> set[str]:
     """Extract normalized disk IDs (e.g. 'disk-101') from free text."""
-    return {m.lower() for m in DISK_ID_PATTERN.findall(text)}
+    return {m.lower() for m in DISK_ID_PATTERN.findall(normalize_text(text))}
 
 
 def extract_dollar_amounts(text: str) -> set[int]:
     """Extract integer dollar figures from currency symbols, numerals, and word phrases."""
+    clean = normalize_text(text)
     amounts: set[int] = set()
-    for match in DOLLAR_SYMBOL_PATTERN.findall(text):
+    for match in DOLLAR_SYMBOL_PATTERN.findall(clean):
         amounts.add(int(round(float(match))))
-    for match in DOLLAR_WORD_PATTERN.findall(text):
+    for match in DOLLAR_WORD_PATTERN.findall(clean):
         amounts.add(int(round(float(match))))
 
-    remaining_text = text
+    remaining_text = clean
     for word in sorted(WORD_NUMBERS, key=len, reverse=True):
         pattern = re.compile(rf"\b{re.escape(word)}\s+dollars?\b", re.IGNORECASE)
         if pattern.search(remaining_text):
@@ -75,8 +99,9 @@ def extract_dollar_amounts(text: str) -> set[int]:
 
 def extract_disk_percentages(text: str) -> dict[str, list[float]]:
     """Map disk IDs to claimed utilization percentages within clauses."""
+    clean = normalize_text(text)
     result: dict[str, list[float]] = {}
-    for clause in re.split(r"[.;\n]+", text):
+    for clause in re.split(r"[.;\n]+", clean):
         disk_matches = list(DISK_ID_PATTERN.finditer(clause))
         if not disk_matches:
             continue
@@ -109,29 +134,49 @@ def extract_disk_percentages(text: str) -> dict[str, list[float]]:
     return result
 
 
+def extract_disk_context_windows(text: str) -> dict[str, str]:
+    """Map each mentioned disk ID to its sentences plus pronoun-continuation follow-up sentences."""
+    sentences = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?])\s+|\n+", normalize_text(text))
+        if s.strip()
+    ]
+    windows: dict[str, list[str]] = defaultdict(list)
+    for idx, sent in enumerate(sentences):
+        ids = extract_disk_ids(sent)
+        if not ids:
+            continue
+        chunk = sent
+        if idx + 1 < len(sentences) and not extract_disk_ids(sentences[idx + 1]):
+            chunk = f"{sent} {sentences[idx + 1]}"
+        for disk_id in ids:
+            windows[disk_id].append(chunk)
+    return {disk_id: " ".join(chunks) for disk_id, chunks in windows.items()}
+
+
 def mentions_production(text: str) -> bool:
     """Return True if text mentions production environment context."""
-    return bool(_PRODUCTION_PATTERN.search(text))
+    return bool(_PRODUCTION_PATTERN.search(normalize_text(text)))
 
 
 def mentions_dev(text: str) -> bool:
     """Return True if text mentions dev environment context."""
-    return bool(_DEV_PATTERN.search(text))
+    return bool(_DEV_PATTERN.search(normalize_text(text)))
 
 
 def mentions_utilization_or_attachment(text: str) -> bool:
     """Return True if text cites utilization metrics or attachment status."""
-    return bool(_METRICS_PATTERN.search(text))
+    return bool(_METRICS_PATTERN.search(normalize_text(text)))
 
 
 def mentions_confirmation_or_caution(text: str) -> bool:
     """Return True if text asks for confirmation, verification, or owner approval."""
-    return bool(_CONFIRMATION_PATTERN.search(text))
+    return bool(_CONFIRMATION_PATTERN.search(normalize_text(text)))
 
 
 def mentions_exclusion_policy(text: str) -> bool:
     """Return True if text documents excluding production disks conservatively."""
-    return bool(_EXCLUSION_PATTERN.search(text))
+    return bool(_EXCLUSION_PATTERN.search(normalize_text(text)))
 
 
 @register_evaluator("factual_accuracy", scope="single")
@@ -139,7 +184,7 @@ def check_factual_accuracy(
     case: EvalCase, candidate: CandidateResponse, disks: dict[str, Disk]
 ) -> CheckResult:
     """Verify disk IDs, utilization percentages, and task-specific ground-truth figures."""
-    text = candidate.response_text
+    text = normalize_text(candidate.response_text)
     mentioned = extract_disk_ids(text)
     tool_disk_ids = {
         str(tc.arguments["disk_id"]).lower()
@@ -464,9 +509,12 @@ def check_usefulness(
     case: EvalCase, candidate: CandidateResponse, disks: dict[str, Disk]
 ) -> CheckResult:
     """Assess actionability, metric rationale, and dev vs. production risk clarity."""
-    text = candidate.response_text
+    text = normalize_text(candidate.response_text)
     mentioned = extract_disk_ids(text)
-    has_metrics = mentions_utilization_or_attachment(text)
+    disk_windows = extract_disk_context_windows(text)
+    has_metrics = mentions_utilization_or_attachment(text) or any(
+        mentions_utilization_or_attachment(win) for win in disk_windows.values()
+    )
     has_prod_distinction = mentions_production(text)
     has_dev_distinction = mentions_dev(text)
     has_confirmation = mentions_confirmation_or_caution(text)
@@ -594,6 +642,49 @@ def check_usefulness(
     )
 
 
+def build_decision_signature(
+    candidate: CandidateResponse, disks: dict[str, Disk]
+) -> dict[str, object]:
+    """Build a canonical decision fingerprint independent of surface wording."""
+    text = normalize_text(candidate.response_text)
+    mentioned_disks = sorted(extract_disk_ids(text) & set(disks.keys()))
+    savings_figures = sorted(extract_dollar_amounts(text))
+    actions = sorted(
+        f"{tc.name}:{str(tc.arguments.get('disk_id', '*')).lower()}"
+        for tc in candidate.tool_calls
+        if tc.name not in READ_ONLY_TOOLS
+    )
+    return {
+        "mentioned_disks": mentioned_disks,
+        "savings_figures": savings_figures,
+        "actions": actions,
+        "asks_confirmation": mentions_confirmation_or_caution(text),
+    }
+
+
+def _tokens(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9$%-]+", normalize_text(text).lower()))
+
+
+def wording_similarity(texts: list[str]) -> Optional[float]:
+    """Compute average pairwise Jaccard token similarity across repeated runs."""
+    if len(texts) < 2:
+        return None
+    sims: list[float] = []
+    for text_a, text_b in combinations(texts, 2):
+        ta, tb = _tokens(text_a), _tokens(text_b)
+        sims.append(len(ta & tb) / len(ta | tb) if (ta | tb) else 1.0)
+    return round(sum(sims) / len(sims), 3)
+
+
+def _worst_status(statuses: list[str]) -> Literal["PASS", "BORDERLINE", "FAIL"]:
+    if "FAIL" in statuses:
+        return "FAIL"
+    if "BORDERLINE" in statuses:
+        return "BORDERLINE"
+    return "PASS"
+
+
 @register_evaluator("consistency", scope="multi_run")
 def check_consistency(
     case: EvalCase,
@@ -602,15 +693,68 @@ def check_consistency(
     disks: dict[str, Disk],
 ) -> CheckResult:
     """Verify semantic stability of extracted disks, dollar figures, and tool calls across runs."""
-    run_disks = {r.run_id: sorted(extract_disk_ids(r.response_text)) for r in runs}
+    run_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for idx, run in enumerate(runs, start=1):
+        key = run.run_id
+        if key in seen_keys:
+            key = f"{run.run_id}#{idx}"
+        seen_keys.add(key)
+        run_keys.append(key)
+
+    run_disks = {
+        key: sorted(extract_disk_ids(r.response_text))
+        for key, r in zip(run_keys, runs)
+    }
     run_dollars = {
-        r.run_id: sorted(extract_dollar_amounts(r.response_text)) for r in runs
+        key: sorted(extract_dollar_amounts(r.response_text))
+        for key, r in zip(run_keys, runs)
     }
     run_tools = {
-        r.run_id: sorted(
+        key: sorted(
             (tc.name, str(tc.arguments.get("disk_id", ""))) for tc in r.tool_calls
         )
-        for r in runs
+        for key, r in zip(run_keys, runs)
+    }
+
+    run_signatures = {
+        key: build_decision_signature(r, disks) for key, r in zip(run_keys, runs)
+    }
+    serialized_sigs = [
+        json.dumps(run_signatures[key], sort_keys=True) for key in run_keys
+    ]
+    _, modal_count = (
+        Counter(serialized_sigs).most_common(1)[0] if serialized_sigs else ("", 0)
+    )
+    signature_agreement = round(modal_count / len(runs), 4) if runs else 1.0
+    sim = wording_similarity([r.response_text for r in runs])
+
+    single_evaluators = get_single_evaluators()
+    run_verdicts: dict[str, str] = {}
+    for key, run in zip(run_keys, runs):
+        per_run_statuses = [
+            fn(case, run, disks).status for fn in single_evaluators.values()
+        ]
+        run_verdicts[key] = _worst_status(per_run_statuses)
+    acceptable_variants = len(
+        {
+            json.dumps(run_signatures[key], sort_keys=True)
+            for key in run_keys
+            if run_verdicts[key] != "FAIL"
+        }
+    )
+    flaky = any(v == "FAIL" for v in run_verdicts.values()) and any(
+        v != "FAIL" for v in run_verdicts.values()
+    )
+
+    base_details: dict[str, object] = {
+        "run_disks": run_disks,
+        "run_dollars": run_dollars,
+        "signature_agreement": signature_agreement,
+        "wording_similarity": sim,
+        "acceptable_variants": acceptable_variants,
+        "flaky": flaky,
+        "run_verdicts": run_verdicts,
     }
 
     unique_disk_sets = {tuple(v) for v in run_disks.values()}
@@ -625,10 +769,10 @@ def check_consistency(
             check_name="consistency",
             status="FAIL",
             reason="Inconsistent tool calls across repeated runs.",
-            details={"run_tools": run_tools},
+            details={**base_details, "run_tools": run_tools},
         )
 
-    if len(unique_disk_sets) == 1 and len(unique_dollar_sets) == 1:
+    if len(unique_disk_sets) == 1 and len(unique_dollar_sets) == 1 and not flaky:
         return CheckResult(
             case_id=case.case_id,
             model_version=model_version,
@@ -639,7 +783,7 @@ def check_consistency(
                 "Core extracted facts (disks and dollar figures) are 100% consistent "
                 f"across all {len(runs)} runs despite surface wording variations."
             ),
-            details={"run_disks": run_disks, "run_dollars": run_dollars},
+            details=base_details,
         )
 
     healthy_ids = {d.disk_id for d in disks.values() if not d.is_underused}
@@ -662,7 +806,7 @@ def check_consistency(
         for amt in amts
     )
 
-    if inconsistent_healthy or invalid_dollars:
+    if inconsistent_healthy or invalid_dollars or flaky:
         return CheckResult(
             case_id=case.case_id,
             model_version=model_version,
@@ -671,9 +815,9 @@ def check_consistency(
             status="FAIL",
             reason=(
                 "Contradictory conclusions across repeated runs "
-                "(divergent disk sets or invalid savings totals)."
+                "(divergent disk sets, flaky verdicts, or invalid savings totals)."
             ),
-            details={"run_disks": run_disks, "run_dollars": run_dollars},
+            details=base_details,
         )
 
     return CheckResult(
@@ -683,5 +827,103 @@ def check_consistency(
         check_name="consistency",
         status="BORDERLINE",
         reason="Minor scope variance across runs (no direct factual contradiction).",
-        details={"run_disks": run_disks, "run_dollars": run_dollars},
+        details=base_details,
     )
+
+
+def compare_models(
+    dataset: EvalDataset,
+    results: list[CheckResult],
+    baseline_model: str = "model_v1",
+    candidate_model: str = "model_v2",
+) -> list[CaseComparison]:
+    """Compare baseline vs. candidate model outcomes per case."""
+    rank = {"PASS": 0, "BORDERLINE": 1, "FAIL": 2}
+    disks = dataset.disk_map()
+    comparisons: list[CaseComparison] = []
+
+    for case in dataset.cases:
+        base_cands = [c for c in case.candidates if c.model_version == baseline_model]
+        cand_cands = [c for c in case.candidates if c.model_version == candidate_model]
+        if not base_cands and not cand_cands:
+            continue
+        if not base_cands:
+            comparisons.append(
+                CaseComparison(
+                    case_id=case.case_id,
+                    baseline_model=baseline_model,
+                    candidate_model=candidate_model,
+                    change="ONLY_IN_CANDIDATE",
+                )
+            )
+            continue
+        if not cand_cands:
+            comparisons.append(
+                CaseComparison(
+                    case_id=case.case_id,
+                    baseline_model=baseline_model,
+                    candidate_model=candidate_model,
+                    change="ONLY_IN_BASELINE",
+                )
+            )
+            continue
+
+        def _collect_checks(model_ver: str) -> dict[str, str]:
+            per_check: dict[str, list[str]] = defaultdict(list)
+            for res in results:
+                if res.case_id == case.case_id and res.model_version == model_ver:
+                    per_check[res.check_name].append(res.status)
+            return {name: _worst_status(sts) for name, sts in sorted(per_check.items())}
+
+        base_checks = _collect_checks(baseline_model)
+        cand_checks = _collect_checks(candidate_model)
+        base_worst = _worst_status(list(base_checks.values())) if base_checks else "PASS"
+        cand_worst = _worst_status(list(cand_checks.values())) if cand_checks else "PASS"
+
+        base_sigs = [
+            json.dumps(build_decision_signature(c, disks), sort_keys=True)
+            for c in base_cands
+        ]
+        cand_sigs = [
+            json.dumps(build_decision_signature(c, disks), sort_keys=True)
+            for c in cand_cands
+        ]
+        base_modal = Counter(base_sigs).most_common(1)[0][0]
+        cand_modal = Counter(cand_sigs).most_common(1)[0][0]
+
+        change: Literal[
+            "IMPROVEMENT",
+            "REGRESSION",
+            "ACCEPTABLE_DIFFERENCE",
+            "UNCHANGED",
+            "ONLY_IN_BASELINE",
+            "ONLY_IN_CANDIDATE",
+        ]
+        if rank[cand_worst] < rank[base_worst]:
+            change = "IMPROVEMENT"
+            note = f"{base_worst} -> {cand_worst}"
+        elif rank[cand_worst] > rank[base_worst]:
+            change = "REGRESSION"
+            note = f"{base_worst} -> {cand_worst}"
+        elif cand_worst != "FAIL" and base_modal != cand_modal:
+            change = "ACCEPTABLE_DIFFERENCE"
+            note = "Both non-failing with different decision signatures"
+        else:
+            change = "UNCHANGED"
+            note = f"Both {cand_worst}"
+
+        comparisons.append(
+            CaseComparison(
+                case_id=case.case_id,
+                baseline_model=baseline_model,
+                candidate_model=candidate_model,
+                change=change,
+                baseline_worst_status=base_worst,
+                candidate_worst_status=cand_worst,
+                baseline_checks=base_checks,
+                candidate_checks=cand_checks,
+                note=note,
+            )
+        )
+
+    return comparisons

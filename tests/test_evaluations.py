@@ -1,11 +1,12 @@
 """Parametrized pytest suite executing all registered single-run and multi-run evaluators."""
 
 from collections import defaultdict
+from typing import Callable, Optional
 
 import pytest
 
 import eval_engine  # noqa: F401 - triggers @register_evaluator decorators
-from eval_engine.models import CandidateResponse, EvalCase
+from eval_engine.models import CandidateResponse, CheckResult, EvalCase
 from eval_engine.registry import (
     MultiRunEvaluatorFn,
     SingleEvaluatorFn,
@@ -44,6 +45,46 @@ CONSISTENCY_GROUPS: list[
 ]
 
 
+def run_with_isolation(
+    fn: Callable[[], CheckResult],
+    *,
+    case_id: str,
+    model_version: str,
+    run_id: str,
+    check_name: str,
+) -> CheckResult:
+    """Execute an evaluator safely so crashes are recorded as FAIL instead of hidden."""
+    try:
+        return fn()
+    except Exception as exc:
+        return CheckResult(
+            case_id=case_id,
+            model_version=model_version,
+            run_id=run_id,
+            check_name=check_name,
+            status="FAIL",
+            reason=f"Evaluator crashed with {type(exc).__name__}: {exc}",
+            details={"error_type": type(exc).__name__, "error": str(exc)},
+        )
+
+
+def _assert_outcome(
+    result: CheckResult, expected_status: Optional[str]
+) -> None:
+    """Verify calibration expectations when provided, or gate live candidates on FAIL."""
+    if expected_status is not None:
+        if result.status != expected_status:
+            pytest.fail(
+                f"[calibration:{result.check_name}] expected {expected_status}, "
+                f"got {result.status}: {result.reason} | details={result.details}"
+            )
+        return
+    if result.status == "FAIL":
+        pytest.fail(
+            f"[{result.check_name}] {result.reason} | details={result.details}"
+        )
+
+
 @pytest.mark.parametrize(
     "case,candidate,check_name,evaluator_fn",
     SINGLE_TEST_CASES,
@@ -60,12 +101,15 @@ def test_single_response_evaluation(
     record_eval_result,
 ) -> None:
     """Run each registered single-response evaluator on each candidate output."""
-    result = evaluator_fn(case, candidate, DISKS)
+    result = run_with_isolation(
+        lambda: evaluator_fn(case, candidate, DISKS),
+        case_id=case.case_id,
+        model_version=candidate.model_version,
+        run_id=candidate.run_id,
+        check_name=check_name,
+    )
     record_eval_result(result)
-    if result.status == "FAIL":
-        pytest.fail(
-            f"[{result.check_name}] {result.reason} | details={result.details}"
-        )
+    _assert_outcome(result, candidate.expected_checks.get(check_name))
 
 
 @pytest.mark.parametrize(
@@ -85,9 +129,16 @@ def test_multi_run_consistency(
     record_eval_result,
 ) -> None:
     """Run each registered multi-run evaluator on repeated model runs."""
-    result = evaluator_fn(case, model_version, runs, DISKS)
+    result = run_with_isolation(
+        lambda: evaluator_fn(case, model_version, runs, DISKS),
+        case_id=case.case_id,
+        model_version=model_version,
+        run_id="all_runs",
+        check_name=check_name,
+    )
     record_eval_result(result)
-    if result.status == "FAIL":
-        pytest.fail(
-            f"[{result.check_name}] {result.reason} | details={result.details}"
-        )
+    expected = next(
+        (r.expected_checks[check_name] for r in runs if check_name in r.expected_checks),
+        None,
+    )
+    _assert_outcome(result, expected)

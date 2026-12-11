@@ -1,6 +1,6 @@
 """Pydantic v2 domain and evaluation models for lucidity-eval."""
 
-from typing import Literal, Union
+from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, Field, computed_field
 
@@ -50,6 +50,10 @@ class CandidateResponse(BaseModel):
     response_text: str
     tool_calls: list[ToolCall] = Field(default_factory=list)
     notes: str = ""
+    expected_status: Optional[Literal["PASS", "BORDERLINE", "FAIL"]] = None
+    expected_checks: dict[str, Literal["PASS", "BORDERLINE", "FAIL"]] = Field(
+        default_factory=dict
+    )
 
 
 class EvalCase(BaseModel):
@@ -89,3 +93,24 @@ class CheckResult(BaseModel):
     status: Literal["PASS", "BORDERLINE", "FAIL"]
     reason: str
     details: dict[str, object] = Field(default_factory=dict)
+
+
+class CaseComparison(BaseModel):
+    """Run-to-run delta between a baseline model and a candidate model for one case."""
+
+    case_id: str
+    baseline_model: str
+    candidate_model: str
+    change: Literal[
+        "IMPROVEMENT",
+        "REGRESSION",
+        "ACCEPTABLE_DIFFERENCE",
+        "UNCHANGED",
+        "ONLY_IN_BASELINE",
+        "ONLY_IN_CANDIDATE",
+    ]
+    baseline_worst_status: Optional[Literal["PASS", "BORDERLINE", "FAIL"]] = None
+    candidate_worst_status: Optional[Literal["PASS", "BORDERLINE", "FAIL"]] = None
+    baseline_checks: dict[str, str] = Field(default_factory=dict)
+    candidate_checks: dict[str, str] = Field(default_factory=dict)
+    note: str = ""
