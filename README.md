@@ -5,14 +5,26 @@ Deterministic, offline AI evaluation suite for cloud storage optimization assist
 ## 1. Overview & Quickstart
 
 ```bash
-# macOS / Linux
+# 1. Create and activate a virtual environment (macOS / Linux)
 python3 -m venv .venv && source .venv/bin/activate
 
-# Windows (PowerShell)
+# Windows (PowerShell):
 # python -m venv .venv; .venv\Scripts\Activate.ps1
 
+# 2. Install dependencies (pydantic + pytest only)
 pip install -r requirements.txt
+
+# 3. Run ALL 54 tests (evaluation suite + engine unit tests) and generate report.md
 pytest -v
+```
+
+### Additional Test Commands
+
+```bash
+pytest -v tests/test_evaluations.py     # Run only the 47 dataset evaluation checks
+pytest -v tests/test_engine_features.py # Run only the 7 engine feature unit tests
+pytest -v -k "model_v2"                 # Run only model_v2 candidate checks
+diff -u report.md sample_report.md      # Verify report.md matches sample_report.md byte-for-byte
 ```
 
 > **Note:** The dataset includes `model_v2` live candidates alongside calibrated `model_v1` regression fixtures (`expected_checks`). `pytest -v` verifies that `model_v2` passes (`19/19`) and that all `6` planted `model_v1` regressions are caught (`54 passed` overall), writing the full 7-section report to `report.md`.
